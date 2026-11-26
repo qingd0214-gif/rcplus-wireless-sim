@@ -230,6 +230,34 @@ Uncrashed 2.43（2025-05 更新）新增螺旋桨损坏系统，**默认开启**
 | `db63350` | **DUML 心跳 25Hz→1Hz 自适应（本案最大元凶）** |
 | 本文档 | 排查手册 + Defender 排除 + 流送池配置 |
 
+## 附：拨轮调音量失效（2026-11-26）
+
+**症状**：右拨轮拨动，仪表上的音量百分比在变，实际听感不变；严重时音量卡在 0%。
+
+**两个叠加成因**：
+
+1. **同名进程有多条音频会话**。Uncrashed 会同时跑两个 `Uncrashed-Win64-Shipping.exe`
+   进程，各挂一条 `ISimpleAudioVolume` 会话（实测 PID 4384 音量 6.9%、18472 音量 33%）。
+   旧实现 `_probe()` 遍历会话只认**最后匹配到的那一条**，于是拨轮改的是没出声的那条
+   —— 百分比动了，耳朵没反应。
+2. **`_applied` 本地缓存脱钩**。旧 `_write()` 认为"上次已写过目标值"就跳过写入；
+   一旦会话指针被重建（进程重启/会话刷新）而进程号没变，缓存仍等于目标值，
+   于是**永远不再写**，音量钉死。
+
+**修复**：`VolumeCtl` 改为接管**所有**同名会话，每次写入前以会话真实
+`GetMasterVolume()` 为准（不再信缓存）；会话集合变化时强制重写一遍；
+写入抛异常立刻重探指针。
+
+**验证方法**：外部把游戏会话音量改成 0.10，2 秒内应被手柄线程拉回目标值。
+
+```sh
+# 快速自查：列出游戏当前的音频会话与音量
+"C:/rcplus-env/Scripts/python.exe" -c "from pycaw.pycaw import AudioUtilities as A; import comtypes; comtypes.CoInitialize(); print([(s.ProcessId, round(s.SimpleAudioVolume.GetMasterVolume(),3)) for s in A.GetAllSessions() if s.Process and 'Uncrashed' in s.Process.name()])"
+```
+
+> 顺带结论：音量数值以 `volume.txt` 为准，进程重启会恢复上次值；
+> 若某项为 0，等于静音，别怀疑手柄。
+
 ## 工具
 
 | 脚本 | 用途 |

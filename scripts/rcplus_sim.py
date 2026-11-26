@@ -375,9 +375,8 @@ class VolumeCtl(threading.Thread):
         self.vol    = self._load()     # 目标音量（主线程写，后台线程读）
         self.error  = None
         self.ready  = False            # 后台是否已连上会话
-        self._sess = None              # ISimpleAudioVolume 指针
-        self._pid  = None
-        self._applied = None           # 上次真正写进去的音量
+        self._sessions = []            # [(pid, ISimpleAudioVolume)] —— 可能不止一条
+        self._applied = None           # 上次真正写进去的音量（仅用于诊断）
         self._t_probe = 0.0
         self._t_save  = 0.0
         self._stop = threading.Event()
@@ -399,38 +398,47 @@ class VolumeCtl(threading.Thread):
             pass
 
     # ---- 音频会话
+    # 2026-11-26：Uncrashed 会同时跑两个同名进程，各挂一条音频会话
+    # （实测 PID 4384 + 18472 同时存在）。以前只认最后匹配到的那一条，
+    # 结果"拨轮把百分比拨到 0 了，听感没变化"——改的是没出声的那条会话。
+    # 现在把所有同名会话全部接管，谁出声都跑不掉。
     def _probe(self, now):
         if now < self._t_probe:
-            return self._sess is not None
+            return bool(self._sessions)
         self._t_probe = now + 1.5
+        found = []
         try:
             from pycaw.pycaw import AudioUtilities
             for s in AudioUtilities.GetAllSessions():
                 p = s.Process
                 if p and p.name().lower() == self.proc:
-                    if s.ProcessId != self._pid:      # 换了进程 → 强制重写一次
-                        self._pid = s.ProcessId
-                        self._applied = None
-                    self._sess = s.SimpleAudioVolume
-                    self.error = None
-                    return True
+                    ctl = s.SimpleAudioVolume
+                    if ctl is not None:
+                        found.append((s.ProcessId, ctl))
+            self.error = None
         except Exception as e:
             self.error = f"{type(e).__name__}: {e}"
-        self._sess, self._pid = None, None
-        return False
+        if [pid for pid, _ in found] != [pid for pid, _ in self._sessions]:
+            self._applied = None        # 会话集合变了 → 下一帧全部重写
+        self._sessions = found
+        return bool(found)
 
     def _write(self, now, force=False):
-        if self._sess is None:
+        if not self._sessions:
             return
-        if not force and self._applied is not None \
-                and abs(self._applied - self.vol) < 0.003:
-            return
-        try:
-            self._sess.SetMasterVolume(float(self.vol), None)
-            self._applied = self.vol
-        except Exception as e:
-            self.error = f"{type(e).__name__}: {e}"
-            self._sess = None
+        for pid, ctl in self._sessions:
+            try:
+                # 以会话真实音量为准，不靠本地缓存：缓存一旦和真实值脱钩
+                # （会话被重建、指针变了），就会永远跳过写入 —— 这正是
+                # "拨轮没反应" 的成因之一。
+                if not force and abs(ctl.GetMasterVolume() - self.vol) < 0.003:
+                    continue
+                ctl.SetMasterVolume(float(self.vol), None)
+                self._applied = self.vol
+            except Exception as e:
+                self.error = f"{type(e).__name__}: {e}"
+                self._t_probe = 0.0      # 指针死了 → 立刻重探，别拿着空转
+                break
 
     # ---- 后台线程：只它碰 COM
     def run(self):
@@ -447,7 +455,7 @@ class VolumeCtl(threading.Thread):
             self.ready = True
             self._write(now)
             self._save(now)
-        self._sess = None
+        self._sessions = []
 
     def stop(self):
         self._stop.set()
